@@ -1,0 +1,28 @@
+{
+  "name": "real-docs-chandra-vs-firered",
+  "default_prompt": "Extract all visible text exactly as written. Preserve reading order and keep tables or forms structurally understandable.",
+  "cases": [
+    {
+      "id": "financial-table",
+      "images": [
+        "./examples/benchmark/assets/real-docs/financial_table.png"
+      ],
+      "tags": [
+        "real-doc",
+        "table",
+        "financial"
+      ]
+    },
+    {
+      "id": "lease-form",
+      "images": [
+        "./examples/benchmark/assets/real-docs/lease_filled.png"
+      ],
+      "tags": [
+        "real-doc",
+        "form",
+        "lease"
+      ]
+    }
+  ]
+}

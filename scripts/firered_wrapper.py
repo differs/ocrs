@@ -52,76 +52,115 @@ def parse_args() -> argparse.Namespace:
         default="official",
         help="Use FireRed official prompt, benchmark prompt, or concatenate both",
     )
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help="Keep the model loaded and serve newline-delimited JSON requests from stdin",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    runtime = FireRedRuntime(args)
+
+    if args.worker:
+        return worker_loop(runtime)
+
     payload = json.load(sys.stdin)
-    benchmark_prompt = str(payload.get("prompt") or default_prompt())
-    prompt = resolve_prompt(args.prompt_mode, benchmark_prompt)
-    images = payload.get("images") or []
-    max_output_tokens = int(payload.get("max_output_tokens") or 4096)
-
-    if not images:
-        raise SystemExit("no images provided")
-
-    try:
-        import torch
-        from qwen_vl_utils import process_vision_info
-        from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
-    except ImportError as exc:  # pragma: no cover - runtime dependency boundary
-        raise SystemExit(
-            "missing dependencies. install with: "
-            "pip install torch transformers qwen-vl-utils accelerate"
-        ) from exc
-
-    load_kwargs: dict[str, Any] = {
-        "device_map": args.device_map,
-    }
-
-    torch_dtype = resolve_dtype(args.dtype, torch)
-    if torch_dtype is not None:
-        load_kwargs["torch_dtype"] = torch_dtype
-
-    if args.attn_implementation:
-        load_kwargs["attn_implementation"] = args.attn_implementation
-
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
-        args.model_id,
-        **load_kwargs,
-    )
-    processor = AutoProcessor.from_pretrained(args.model_id)
-
-    messages = build_messages(images, prompt)
-    text = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = processor(
-        text=[text],
-        images=image_inputs,
-        videos=video_inputs,
-        padding=True,
-        return_tensors="pt",
-    )
-    inputs = inputs.to(model.device)
-
-    generated_ids = model.generate(**inputs, max_new_tokens=max_output_tokens)
-    generated_ids_trimmed = [
-        out_ids[len(in_ids) :]
-        for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
-    ]
-    output_text = processor.batch_decode(
-        generated_ids_trimmed,
-        skip_special_tokens=True,
-        clean_up_tokenization_spaces=False,
-    )
-
-    json.dump({"text": output_text[0].strip()}, sys.stdout, ensure_ascii=False)
+    emit_response({"text": runtime.run(payload)})
     return 0
+
+
+class FireRedRuntime:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+
+        try:
+            import torch
+            from qwen_vl_utils import process_vision_info
+            from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+        except ImportError as exc:  # pragma: no cover - runtime dependency boundary
+            raise SystemExit(
+                "missing dependencies. install with: "
+                "pip install torch transformers qwen-vl-utils accelerate"
+            ) from exc
+
+        load_kwargs: dict[str, Any] = {
+            "device_map": args.device_map,
+        }
+
+        torch_dtype = resolve_dtype(args.dtype, torch)
+        if torch_dtype is not None:
+            load_kwargs["torch_dtype"] = torch_dtype
+
+        if args.attn_implementation:
+            load_kwargs["attn_implementation"] = args.attn_implementation
+
+        self.model = Qwen3VLForConditionalGeneration.from_pretrained(
+            args.model_id,
+            **load_kwargs,
+        )
+        self.processor = AutoProcessor.from_pretrained(args.model_id)
+        self.process_vision_info = process_vision_info
+
+    def run(self, payload: dict[str, Any]) -> str:
+        benchmark_prompt = str(payload.get("prompt") or default_prompt())
+        prompt = resolve_prompt(self.args.prompt_mode, benchmark_prompt)
+        images = payload.get("images") or []
+        max_output_tokens = int(payload.get("max_output_tokens") or 4096)
+
+        if not images:
+            raise ValueError("no images provided")
+
+        messages = build_messages(images, prompt)
+        text = self.processor.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        image_inputs, video_inputs = self.process_vision_info(messages)
+        inputs = self.processor(
+            text=[text],
+            images=image_inputs,
+            videos=video_inputs,
+            padding=True,
+            return_tensors="pt",
+        )
+        inputs = inputs.to(self.model.device)
+
+        generated_ids = self.model.generate(**inputs, max_new_tokens=max_output_tokens)
+        generated_ids_trimmed = [
+            out_ids[len(in_ids) :]
+            for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
+        ]
+        output_text = self.processor.batch_decode(
+            generated_ids_trimmed,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        return output_text[0].strip()
+
+
+def worker_loop(runtime: FireRedRuntime) -> int:
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        try:
+            payload = json.loads(line)
+            emit_response({"text": runtime.run(payload)})
+        except Exception as exc:  # pragma: no cover - defensive worker boundary
+            emit_response({"error": str(exc)})
+
+    return 0
+
+
+def emit_response(payload: dict[str, Any]) -> None:
+    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
 
 
 def build_messages(images: list[str], prompt: str) -> list[dict[str, Any]]:

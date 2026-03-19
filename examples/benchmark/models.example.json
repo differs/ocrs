@@ -16,9 +16,16 @@
       "args": [
         "scripts/chandra_wrapper.py",
         "--method",
-        "hf"
+        "hf",
+        "--prompt-mode",
+        "official",
+        "--worker"
       ],
       "working_dir": ".",
+      "execution_mode": "worker",
+      "env": {
+        "TORCH_DEVICE": "cpu"
+      },
       "max_output_tokens": 4096
     },
     {
@@ -26,9 +33,13 @@
       "backend": "command",
       "command": "python3",
       "args": [
-        "scripts/firered_wrapper.py"
+        "scripts/firered_wrapper.py",
+        "--prompt-mode",
+        "official",
+        "--worker"
       ],
       "working_dir": ".",
+      "execution_mode": "worker",
       "max_output_tokens": 4096
     },
     {

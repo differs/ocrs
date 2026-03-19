@@ -8,9 +8,11 @@
       "args": [
         "scripts/firered_wrapper.py",
         "--prompt-mode",
-        "official"
+        "official",
+        "--worker"
       ],
       "working_dir": ".",
+      "execution_mode": "worker",
       "max_output_tokens": 512
     }
   ]

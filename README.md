@@ -32,9 +32,10 @@
 - `benchmark run`
   - 读取模型清单和数据集清单
   - 批量跑多模型、多 case
+  - 支持 `command` backend 常驻 worker，避免每个 case 重新加载模型
   - 记录每个 case 的输出文本和耗时
   - 计算字符级相似度、CER、完全一致率
-  - 生成 `json` 原始结果和 `markdown` 汇总报告
+  - 生成 `json` 原始结果和带模型输出内容的 `markdown` 汇总报告
 - `benchmark report`
   - 从历史 `json` 结果重新生成 `markdown` 报告
 
@@ -69,7 +70,8 @@
 
 这个 backend 的约定很简单：
 
-- 程序从 `stdin` 接收一段 JSON：
+- `execution_mode` 不写时默认是一次一进程；设成 `worker` 后，会在 benchmark 开始时只拉起一次进程，后续按行复用
+- 一次一进程模式下，程序从 `stdin` 接收一段 JSON：
 
 ```json
 {
@@ -85,6 +87,7 @@
 - 程序往 `stdout` 输出：
   - 纯文本，或者
   - JSON，且包含 `text` / `output_text` / `answer` 任一字段
+- `worker` 模式下，输入输出协议相同，只是改成一行一个 JSON，请求和响应都必须以换行结尾
 
 这样你可以很快给 `LightOnOCR-2-1B`、`Chandra OCR`、`FireRed-OCR` 之类模型写单独 wrapper。
 
@@ -150,11 +153,11 @@ python3 scripts/firered_wrapper.py
 
 - `scripts/chandra_wrapper.py`
 
-这个脚本按 Chandra 官方 CLI 来调用：
+这个脚本现在直接走 Chandra 官方 Python API，支持一次一进程和常驻 worker 两种模式：
 
 ```bash
 pip install chandra-ocr[hf]
-python3 scripts/chandra_wrapper.py --method hf
+python3 scripts/chandra_wrapper.py --method hf --worker
 ```
 
 如果你想走官方推荐的 vLLM 路线：
@@ -231,6 +234,22 @@ cargo run -- benchmark report \
   --output benchmark-runs/<run-id>-rerendered.md
 ```
 
+真实文档对比现成示例：
+
+```bash
+./.venv-benchmark/bin/pip install "chandra-ocr[hf]"
+./.venv-benchmark/bin/pip install transformers qwen-vl-utils accelerate
+
+cargo run --release -- benchmark run \
+  --models examples/benchmark/models.real-docs.json \
+  --dataset examples/benchmark/dataset.real-docs.json
+```
+
+这组 real-docs 示例使用同一批官方公开文档样本，当前包含：
+
+- `financial_table.png`
+- `lease_filled.png`
+
 ### 模型清单格式
 
 OpenAI 兼容本地服务：
@@ -257,7 +276,8 @@ OpenAI 兼容本地服务：
     "scripts/run_local_ocr.py",
     "--model",
     "lightonai/LightOnOCR-2-1B"
-  ]
+  ],
+  "execution_mode": "worker"
 }
 ```
 

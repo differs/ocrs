@@ -4,13 +4,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::{fs, io::AsyncWriteExt, process::Command};
+use tokio::{
+    fs,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
+};
 
 use crate::{
     config::{DEFAULT_MAX_OUTPUT_TOKENS, OpenAiConfig},
@@ -81,8 +87,18 @@ struct CommandModel {
     working_dir: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    execution_mode: CommandExecutionMode,
     detail: Option<ImageDetail>,
     max_output_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum CommandExecutionMode {
+    #[default]
+    OneShot,
+    Worker,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +172,15 @@ struct CommandInput {
     max_output_tokens: u32,
 }
 
+struct CommandWorker {
+    printable_command: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
 pub async fn handle(command: BenchmarkCommand) -> Result<(), AppError> {
     match command {
         BenchmarkCommand::Run(args) => run_benchmark(args).await,
@@ -207,6 +232,7 @@ async fn execute_benchmark(
     dataset_manifest: &Path,
 ) -> Result<BenchmarkRun, AppError> {
     let client = OpenAiVisionClient::new();
+    let mut command_workers = spawn_command_workers(models).await?;
     let created_at_unix_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -228,9 +254,18 @@ async fn execute_benchmark(
         let images = parse_case_images(&case.images)?;
         let mut results = Vec::with_capacity(models.models.len());
 
-        for model in &models.models {
+        for (model_index, model) in models.models.iter().enumerate() {
             let started = Instant::now();
-            let outcome = run_single_model(&client, model, &prompt, &images).await;
+            let outcome = run_single_model(
+                &client,
+                model,
+                command_workers
+                    .get_mut(model_index)
+                    .and_then(Option::as_mut),
+                &prompt,
+                &images,
+            )
+            .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
 
             match outcome {
@@ -289,6 +324,7 @@ async fn execute_benchmark(
 async fn run_single_model(
     client: &OpenAiVisionClient,
     model: &ModelConfig,
+    command_worker: Option<&mut CommandWorker>,
     prompt: &str,
     images: &[ImageSource],
 ) -> Result<String, AppError> {
@@ -310,12 +346,15 @@ async fn run_single_model(
 
             Ok(response.answer)
         }
-        ModelConfig::Command(config) => run_command_model(config, prompt, images).await,
+        ModelConfig::Command(config) => {
+            run_command_model(config, command_worker, prompt, images).await
+        }
     }
 }
 
 async fn run_command_model(
     config: &CommandModel,
+    command_worker: Option<&mut CommandWorker>,
     prompt: &str,
     images: &[ImageSource],
 ) -> Result<String, AppError> {
@@ -336,18 +375,27 @@ async fn run_command_model(
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
     };
 
-    let mut command = Command::new(&config.command);
-    command.args(&config.args);
+    match (config.execution_mode, command_worker) {
+        (CommandExecutionMode::Worker, Some(worker)) => worker.run(&input).await,
+        (CommandExecutionMode::Worker, None) => Err(AppError::InvalidBenchmarkConfig(format!(
+            "worker runtime was not initialized for model `{}`",
+            config.id
+        ))),
+        (CommandExecutionMode::OneShot, _) => run_command_model_oneshot(config, &input).await,
+    }
+}
+
+async fn run_command_model_oneshot(
+    config: &CommandModel,
+    input: &CommandInput,
+) -> Result<String, AppError> {
+    let printable_command = printable_command(config);
+    let mut command = prepare_command(config)?;
+
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    command.envs(config.env.iter());
 
-    if let Some(working_dir) = &config.working_dir {
-        command.current_dir(expand_user_path(working_dir)?);
-    }
-
-    let printable_command = format!("{} {}", config.command, config.args.join(" "));
     let mut child = command.spawn()?;
     let Some(mut stdin) = child.stdin.take() else {
         return Err(AppError::InvalidCommandOutput(
@@ -356,7 +404,7 @@ async fn run_command_model(
     };
 
     stdin
-        .write_all(serde_json::to_string(&input)?.as_bytes())
+        .write_all(serde_json::to_string(input)?.as_bytes())
         .await?;
     stdin.shutdown().await?;
     drop(stdin);
@@ -374,10 +422,49 @@ async fn run_command_model(
         });
     }
 
-    parse_command_stdout(&output.stdout)
+    parse_command_stdout(&output.stdout, &printable_command)
 }
 
-fn parse_command_stdout(stdout: &[u8]) -> Result<String, AppError> {
+async fn spawn_command_workers(
+    models: &ModelManifest,
+) -> Result<Vec<Option<CommandWorker>>, AppError> {
+    let mut workers = Vec::with_capacity(models.models.len());
+
+    for model in &models.models {
+        match model {
+            ModelConfig::Command(config)
+                if config.execution_mode == CommandExecutionMode::Worker =>
+            {
+                workers.push(Some(CommandWorker::spawn(config)?));
+            }
+            _ => workers.push(None),
+        }
+    }
+
+    Ok(workers)
+}
+
+fn prepare_command(config: &CommandModel) -> Result<Command, AppError> {
+    let mut command = Command::new(&config.command);
+    command.args(&config.args);
+    command.envs(config.env.iter());
+
+    if let Some(working_dir) = &config.working_dir {
+        command.current_dir(expand_user_path(working_dir)?);
+    }
+
+    Ok(command)
+}
+
+fn printable_command(config: &CommandModel) -> String {
+    if config.args.is_empty() {
+        config.command.clone()
+    } else {
+        format!("{} {}", config.command, config.args.join(" "))
+    }
+}
+
+fn parse_command_stdout(stdout: &[u8], printable_command: &str) -> Result<String, AppError> {
     let raw = String::from_utf8_lossy(stdout).trim().to_owned();
     if raw.is_empty() {
         return Err(AppError::InvalidCommandOutput(
@@ -386,6 +473,13 @@ fn parse_command_stdout(stdout: &[u8]) -> Result<String, AppError> {
     }
 
     if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(AppError::CommandFailed {
+                command: printable_command.to_owned(),
+                stderr: error.trim().to_owned(),
+            });
+        }
+
         for key in ["text", "output_text", "answer"] {
             if let Some(text) = value.get(key).and_then(Value::as_str) {
                 let trimmed = text.trim();
@@ -618,6 +712,24 @@ fn render_markdown_report(run: &BenchmarkRun) -> String {
         }
 
         out.push('\n');
+
+        let has_outputs = case.results.iter().any(|result| {
+            result
+                .output_text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+        });
+        if has_outputs {
+            out.push_str("#### Outputs\n\n");
+
+            for result in &case.results {
+                if let Some(output_text) = &result.output_text {
+                    out.push_str(&format!("##### {}\n\n", result.model_id));
+                    out.push_str(&render_fenced_block(output_text));
+                    out.push('\n');
+                }
+            }
+        }
     }
 
     out
@@ -657,6 +769,15 @@ fn format_optional_percent(value: Option<f64>) -> String {
     }
 }
 
+fn render_fenced_block(content: &str) -> String {
+    let fence = if content.contains("```") {
+        "~~~~"
+    } else {
+        "```"
+    };
+    format!("{fence}\n{}\n{fence}\n", content.trim())
+}
+
 fn slugify(value: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -689,7 +810,141 @@ impl ModelConfig {
     fn backend(&self) -> &'static str {
         match self {
             Self::OpenAiCompatible(_) => "openai-compatible",
-            Self::Command(_) => "command",
+            Self::Command(config) => config.execution_mode.backend_label(),
+        }
+    }
+}
+
+impl CommandExecutionMode {
+    fn backend_label(self) -> &'static str {
+        match self {
+            Self::OneShot => "command",
+            Self::Worker => "command-worker",
+        }
+    }
+}
+
+impl CommandWorker {
+    fn spawn(config: &CommandModel) -> Result<Self, AppError> {
+        let printable_command = printable_command(config);
+        let mut command = prepare_command(config)?;
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        command.kill_on_drop(true);
+
+        let mut child = command.spawn()?;
+        let Some(stdin) = child.stdin.take() else {
+            return Err(AppError::InvalidCommandOutput(
+                "failed to open worker stdin".to_owned(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return Err(AppError::InvalidCommandOutput(
+                "failed to open worker stdout".to_owned(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            return Err(AppError::InvalidCommandOutput(
+                "failed to open worker stderr".to_owned(),
+            ));
+        };
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_task = Some(spawn_stderr_drain(stderr, Arc::clone(&stderr_tail)));
+
+        Ok(Self {
+            printable_command,
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_task,
+        })
+    }
+
+    async fn run(&mut self, input: &CommandInput) -> Result<String, AppError> {
+        self.stdin
+            .write_all(serde_json::to_string(input)?.as_bytes())
+            .await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+
+        let mut response = String::new();
+        let bytes_read = self.stdout.read_line(&mut response).await?;
+        if bytes_read == 0 {
+            return Err(self.worker_exit_error().await);
+        }
+
+        parse_command_stdout(response.as_bytes(), &self.printable_command)
+    }
+
+    async fn worker_exit_error(&mut self) -> AppError {
+        let status = self.child.wait().await.ok();
+        if let Some(stderr_task) = self.stderr_task.take() {
+            let _ = stderr_task.await;
+        }
+        let stderr = self.current_stderr_tail();
+
+        let reason = if stderr.is_empty() {
+            match status {
+                Some(status) => format!("worker exited before returning a response ({status})"),
+                None => "worker exited before returning a response".to_owned(),
+            }
+        } else {
+            stderr
+        };
+
+        AppError::CommandFailed {
+            command: self.printable_command.clone(),
+            stderr: reason,
+        }
+    }
+
+    fn current_stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|tail| tail.trim().to_owned())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for CommandWorker {
+    fn drop(&mut self) {
+        if let Some(stderr_task) = self.stderr_task.take() {
+            stderr_task.abort();
+        }
+    }
+}
+
+fn spawn_stderr_drain(stderr: ChildStderr, tail: Arc<Mutex<String>>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stderr = BufReader::new(stderr);
+        let mut buffer = String::new();
+
+        loop {
+            buffer.clear();
+            match stderr.read_line(&mut buffer).await {
+                Ok(0) => break,
+                Ok(_) => append_stderr_tail(&tail, &buffer),
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn append_stderr_tail(tail: &Arc<Mutex<String>>, line: &str) {
+    const STDERR_TAIL_LIMIT: usize = 16 * 1024;
+
+    if let Ok(mut current) = tail.lock() {
+        current.push_str(line);
+        if current.len() > STDERR_TAIL_LIMIT {
+            let keep_from = current.len() - STDERR_TAIL_LIMIT;
+            let trimmed = current
+                .char_indices()
+                .find(|(index, _)| *index >= keep_from)
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            current.replace_range(..trimmed, "");
         }
     }
 }
@@ -735,26 +990,44 @@ mod tests {
               "backend": "command",
               "command": "python3",
               "args": ["wrapper.py"]
+            },
+            {
+              "id": "persistent-wrapper",
+              "backend": "command",
+              "command": "python3",
+              "args": ["wrapper.py", "--worker"],
+              "execution_mode": "worker"
             }
           ]
         }"#;
 
         let parsed: ModelManifest = serde_json::from_str(manifest).unwrap();
-        assert_eq!(parsed.models.len(), 2);
+        assert_eq!(parsed.models.len(), 3);
         assert_eq!(parsed.models[0].backend(), "openai-compatible");
         assert_eq!(parsed.models[1].backend(), "command");
+        assert_eq!(parsed.models[2].backend(), "command-worker");
     }
 
     #[test]
     fn parses_command_stdout_as_plain_text_or_json() {
         assert_eq!(
-            parse_command_stdout(b" hello \n").unwrap(),
+            parse_command_stdout(b" hello \n", "wrapper").unwrap(),
             "hello".to_owned()
         );
         assert_eq!(
-            parse_command_stdout(br#"{"text":"world"}"#).unwrap(),
+            parse_command_stdout(br#"{"text":"world"}"#, "wrapper").unwrap(),
             "world".to_owned()
         );
+    }
+
+    #[test]
+    fn surfaces_command_json_errors() {
+        let error = parse_command_stdout(br#"{"error":"model crashed"}"#, "wrapper").unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::CommandFailed { command, stderr }
+                if command == "wrapper" && stderr == "model crashed"
+        ));
     }
 
     #[test]
@@ -805,5 +1078,7 @@ mod tests {
         let markdown = render_markdown_report(&run);
         assert!(markdown.contains("glm-ocr"));
         assert!(markdown.contains("case-1"));
+        assert!(markdown.contains("#### Outputs"));
+        assert!(markdown.contains("hello"));
     }
 }

@@ -1,0 +1,44 @@
+{
+  "name": "real-docs-local-workers",
+  "models": [
+    {
+      "id": "chandra-hf-worker",
+      "backend": "command",
+      "command": "./.venv-benchmark/bin/python",
+      "args": [
+        "scripts/chandra_wrapper.py",
+        "--method",
+        "hf",
+        "--prompt-mode",
+        "official",
+        "--worker"
+      ],
+      "working_dir": ".",
+      "env": {
+        "TORCH_DEVICE": "cpu",
+        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      },
+      "execution_mode": "worker",
+      "max_output_tokens": 768
+    },
+    {
+      "id": "firered-hf-worker",
+      "backend": "command",
+      "command": "./.venv-benchmark/bin/python",
+      "args": [
+        "scripts/firered_wrapper.py",
+        "--prompt-mode",
+        "official",
+        "--worker"
+      ],
+      "working_dir": ".",
+      "env": {
+        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+        "TOKENIZERS_PARALLELISM": "false"
+      },
+      "execution_mode": "worker",
+      "max_output_tokens": 768
+    }
+  ]
+}
