@@ -1,0 +1,63 @@
+{
+  "name": "local-ocr-models",
+  "models": [
+    {
+      "id": "chandra-vllm",
+      "backend": "openai-compatible",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key": "EMPTY",
+      "model": "chandra",
+      "max_output_tokens": 4096
+    },
+    {
+      "id": "chandra-hf-wrapper",
+      "backend": "command",
+      "command": "python3",
+      "args": [
+        "scripts/chandra_wrapper.py",
+        "--method",
+        "hf"
+      ],
+      "working_dir": ".",
+      "max_output_tokens": 4096
+    },
+    {
+      "id": "firered-hf-wrapper",
+      "backend": "command",
+      "command": "python3",
+      "args": [
+        "scripts/firered_wrapper.py"
+      ],
+      "working_dir": ".",
+      "max_output_tokens": 4096
+    },
+    {
+      "id": "glm-ocr-vllm",
+      "backend": "openai-compatible",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key": "EMPTY",
+      "model": "zai-org/GLM-OCR",
+      "max_output_tokens": 2048
+    },
+    {
+      "id": "qianfan-ocr-sglang",
+      "backend": "openai-compatible",
+      "base_url": "http://127.0.0.1:30000/v1",
+      "api_key": "EMPTY",
+      "model": "baidu/Qianfan-OCR",
+      "max_output_tokens": 2048
+    },
+    {
+      "id": "lightonocr-wrapper",
+      "backend": "command",
+      "command": "python3",
+      "args": [
+        "scripts/run_local_ocr.py",
+        "--model",
+        "lightonai/LightOnOCR-2-1B"
+      ],
+      "working_dir": ".",
+      "max_output_tokens": 2048
+    }
+  ]
+}

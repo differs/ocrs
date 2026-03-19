@@ -1,3 +1,7 @@
 /target
 .env
 .env.local
+benchmark-runs/
+
+.venv-benchmark/
+__pycache__/

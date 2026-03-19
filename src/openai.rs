@@ -101,6 +101,36 @@ impl OpenAiVisionClient {
             answer,
         })
     }
+
+    pub async fn analyze_chat_completions(
+        &self,
+        config: &OpenAiConfig,
+        request: AnalyzeVisionRequest,
+    ) -> Result<AnalysisResult, AppError> {
+        let body = build_chat_completions_body(&request).await?;
+        let response = self
+            .http
+            .post(format!("{}/chat/completions", config.base_url))
+            .bearer_auth(&config.api_key)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = response.status();
+        let payload: Value = response.json().await?;
+
+        if !status.is_success() {
+            return Err(AppError::Api(format_api_error(status, &payload)));
+        }
+
+        let answer = extract_chat_output_text(&payload).ok_or(AppError::MissingOutputText)?;
+
+        Ok(AnalysisResult {
+            model: request.model,
+            image_count: request.images.len(),
+            answer,
+        })
+    }
 }
 
 pub async fn build_responses_body(request: &AnalyzeVisionRequest) -> Result<Value, AppError> {
@@ -121,6 +151,30 @@ pub async fn build_responses_body(request: &AnalyzeVisionRequest) -> Result<Valu
             "content": content,
         }],
         "max_output_tokens": request.max_output_tokens,
+    }))
+}
+
+pub async fn build_chat_completions_body(
+    request: &AnalyzeVisionRequest,
+) -> Result<Value, AppError> {
+    let mut content = Vec::with_capacity(request.images.len() + 1);
+    content.push(json!({
+        "type": "text",
+        "text": request.prompt,
+    }));
+
+    for image in &request.images {
+        content.push(image.to_chat_content_part().await?);
+    }
+
+    Ok(json!({
+        "model": request.model,
+        "messages": [{
+            "role": "user",
+            "content": content,
+        }],
+        "max_tokens": request.max_output_tokens,
+        "stream": false,
     }))
 }
 
@@ -160,6 +214,45 @@ pub fn extract_output_text(payload: &Value) -> Option<String> {
         None
     } else {
         Some(fragments.join("\n\n"))
+    }
+}
+
+pub fn extract_chat_output_text(payload: &Value) -> Option<String> {
+    let content = payload
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("message")?
+        .get("content")?;
+
+    match content {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Value::Array(parts) => {
+            let mut fragments = Vec::new();
+
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        fragments.push(trimmed.to_owned());
+                    }
+                }
+            }
+
+            if fragments.is_empty() {
+                None
+            } else {
+                Some(fragments.join("\n\n"))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -216,6 +309,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn builds_expected_chat_completions_payload_for_remote_images() {
+        let request = AnalyzeVisionRequest {
+            model: "glm-ocr".to_owned(),
+            prompt: "Extract visible text".to_owned(),
+            detail: ImageDetail::Auto,
+            max_output_tokens: 1024,
+            images: vec![ImageSource::Remote(
+                "https://example.com/doc.png".to_owned(),
+            )],
+        };
+
+        let body = build_chat_completions_body(&request).await.unwrap();
+
+        assert_eq!(body.get("model").and_then(Value::as_str), Some("glm-ocr"));
+        assert_eq!(body.get("max_tokens").and_then(Value::as_u64), Some(1024));
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"].as_str(),
+            Some("https://example.com/doc.png")
+        );
+    }
+
     #[test]
     fn extracts_text_from_top_level_field() {
         let payload = json!({
@@ -242,6 +357,22 @@ mod tests {
         assert_eq!(
             extract_output_text(&payload),
             Some("line one\n\nline two".to_owned())
+        );
+    }
+
+    #[test]
+    fn extracts_text_from_chat_completions_string_content() {
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "recognized text"
+                }
+            }]
+        });
+
+        assert_eq!(
+            extract_chat_output_text(&payload),
+            Some("recognized text".to_owned())
         );
     }
 }

@@ -1,0 +1,20 @@
+{
+  "name": "invoice-and-table-smoke-test",
+  "default_prompt": "Extract all visible text exactly as written. Preserve reading order and keep tables readable.",
+  "cases": [
+    {
+      "id": "invoice-001",
+      "images": [
+        "./samples/invoice-001.png"
+      ],
+      "reference_text": "ACME Corp Invoice #1001"
+    },
+    {
+      "id": "table-001",
+      "images": [
+        "./samples/table-001.png"
+      ],
+      "reference_text": "Quarter Revenue Q1 Q2 Q3 Q4"
+    }
+  ]
+}

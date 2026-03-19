@@ -1,0 +1,17 @@
+{
+  "name": "firered-smoke",
+  "models": [
+    {
+      "id": "firered-hf-wrapper",
+      "backend": "command",
+      "command": "./.venv-benchmark/bin/python",
+      "args": [
+        "scripts/firered_wrapper.py",
+        "--prompt-mode",
+        "official"
+      ],
+      "working_dir": ".",
+      "max_output_tokens": 512
+    }
+  ]
+}

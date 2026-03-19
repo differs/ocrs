@@ -13,10 +13,10 @@ pub enum ImageSource {
 }
 
 impl ImageSource {
-    pub async fn to_input_content(&self, detail: &str) -> Result<Value, AppError> {
+    pub async fn to_url_string(&self) -> Result<String, AppError> {
         match self {
             Self::Local(path) => {
-                let expanded_path = expand_tilde(path)?;
+                let expanded_path = expand_user_path(path)?;
                 let display_path = expanded_path.display().to_string();
 
                 let bytes =
@@ -35,23 +35,41 @@ impl ImageSource {
                     return Err(AppError::UnsupportedImage { path: display_path });
                 }
 
-                let data_url = format!(
+                Ok(format!(
                     "data:{};base64,{}",
                     kind.mime_type(),
                     STANDARD.encode(bytes)
-                );
-
-                Ok(json!({
-                    "type": "input_image",
-                    "image_url": data_url,
-                    "detail": detail,
-                }))
+                ))
             }
-            Self::Remote(url) => Ok(json!({
-                "type": "input_image",
-                "image_url": url,
-                "detail": detail,
-            })),
+            Self::Remote(url) => Ok(url.clone()),
+        }
+    }
+
+    pub async fn to_input_content(&self, detail: &str) -> Result<Value, AppError> {
+        let url = self.to_url_string().await?;
+
+        Ok(json!({
+            "type": "input_image",
+            "image_url": url,
+            "detail": detail,
+        }))
+    }
+
+    pub async fn to_chat_content_part(&self) -> Result<Value, AppError> {
+        let url = self.to_url_string().await?;
+
+        Ok(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": url,
+            },
+        }))
+    }
+
+    pub fn to_command_input(&self) -> Result<String, AppError> {
+        match self {
+            Self::Local(path) => Ok(expand_user_path(path)?.display().to_string()),
+            Self::Remote(url) => Ok(url.clone()),
         }
     }
 }
@@ -101,7 +119,7 @@ pub fn collect_sources(request: &AnalyzeImageRequest) -> Result<Vec<ImageSource>
     Ok(sources)
 }
 
-fn expand_tilde(path: &str) -> Result<PathBuf, AppError> {
+pub fn expand_user_path(path: &str) -> Result<PathBuf, AppError> {
     if path == "~" || path.starts_with("~/") {
         let home = env::var("HOME").map_err(|_| AppError::HomeDirectoryUnavailable)?;
         let suffix = path.strip_prefix("~/").unwrap_or_default();
@@ -158,14 +176,22 @@ mod tests {
         let path = dir.path().join("sample.png");
         fs::write(&path, one_pixel_png()).await.unwrap();
 
-        let content = ImageSource::Local(path.display().to_string())
-            .to_input_content("high")
-            .await
-            .unwrap();
+        let source = ImageSource::Local(path.display().to_string());
+        let content = source.to_input_content("high").await.unwrap();
+        let chat_content = source.to_chat_content_part().await.unwrap();
 
         let image_url = content.get("image_url").and_then(Value::as_str).unwrap();
 
         assert!(image_url.starts_with("data:image/png;base64,"));
         assert_eq!(content.get("detail").and_then(Value::as_str), Some("high"));
+        assert_eq!(chat_content["image_url"]["url"].as_str(), Some(image_url));
+    }
+
+    #[test]
+    fn local_command_input_expands_home_directory() {
+        let source = ImageSource::Local("~/image.png".to_owned());
+        let resolved = source.to_command_input().unwrap();
+
+        assert!(resolved.ends_with("/image.png"));
     }
 }

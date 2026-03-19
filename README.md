@@ -1,6 +1,9 @@
 # ocrs
 
-一个用 Rust 写的 MCP server，走 `stdio` 协议，默认接 OpenAI `gpt-5.4` 做 OCR 和通用图片理解。
+一个用 Rust 写的 OCR 工具箱：
+
+- MCP server：走 `stdio` 协议，默认接 OpenAI `gpt-5.4` 做 OCR 和通用图片理解
+- benchmark CLI：对比本地部署 OCR / VLM 模型的识别效果、耗时和文本误差
 
 ## 为什么默认用 `gpt-5.4`
 
@@ -26,10 +29,142 @@
   - 支持自定义 prompt
   - 支持 `detail=low|high|original|auto`
   - 支持按请求覆盖模型名和输出 token 上限
+- `benchmark run`
+  - 读取模型清单和数据集清单
+  - 批量跑多模型、多 case
+  - 记录每个 case 的输出文本和耗时
+  - 计算字符级相似度、CER、完全一致率
+  - 生成 `json` 原始结果和 `markdown` 汇总报告
+- `benchmark report`
+  - 从历史 `json` 结果重新生成 `markdown` 报告
 
 默认 prompt 偏 OCR：
 
 > 先尽量准确提取可见文字，再补充图片/布局/UI/表格等理解结果。
+
+## 本地模型对比软件
+
+这次已经把“对比本地部署模型效果”的首版做进来了。
+
+### 支持的本地部署接入方式
+
+1. `openai-compatible`
+
+适合已经通过下列服务启动的本地模型：
+
+- `vLLM`
+- `SGLang`
+- `Ollama`
+
+这些服务当前官方文档都支持 OpenAI 兼容的视觉 / Chat Completions 接口：
+
+- vLLM: https://docs.vllm.ai/en/latest/features/multimodal_inputs.html
+- vLLM OpenAI server: https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html
+- SGLang OpenAI Vision: https://docs.sglang.ai/backend/openai_api_vision.html
+- Ollama OpenAI compatibility: https://docs.ollama.com/api/openai-compatibility
+
+2. `command`
+
+适合不能直接挂 OpenAI 兼容接口、但你能自己写本地 wrapper 的模型。
+
+这个 backend 的约定很简单：
+
+- 程序从 `stdin` 接收一段 JSON：
+
+```json
+{
+  "prompt": "Extract all visible text exactly as written.",
+  "images": [
+    "/abs/path/doc.png"
+  ],
+  "detail": "auto",
+  "max_output_tokens": 2048
+}
+```
+
+- 程序往 `stdout` 输出：
+  - 纯文本，或者
+  - JSON，且包含 `text` / `output_text` / `answer` 任一字段
+
+这样你可以很快给 `LightOnOCR-2-1B`、`Chandra OCR`、`FireRed-OCR` 之类模型写单独 wrapper。
+
+### FireRed-OCR 也已经接进来了
+
+按 `2026-03-19` 查到的 FireRed 官方 Hugging Face 模型页：
+
+- `FireRed-OCR` 当前是 `2B` 量级，基于 `Qwen3-VL-2B-Instruct`
+- 官方 quick start 走 `transformers + qwen-vl-utils`
+- 官方页把它标成 OmniDocBench v1.5 `92.94%` overall
+- 代码和权重许可是 `Apache-2.0`
+
+官方来源：
+
+- https://huggingface.co/FireRedTeam/FireRed-OCR
+- https://github.com/FireRedTeam/FireRed-OCR
+
+仓库里现在给的是 `HuggingFace` wrapper 方案：
+
+1. benchmark 示例模型
+
+- `firered-hf-wrapper`
+- 配置在 `examples/benchmark/models.example.json`
+
+2. wrapper 脚本
+
+- `scripts/firered_wrapper.py`
+
+安装依赖后就能直接给 benchmark 调：
+
+```bash
+pip install torch transformers qwen-vl-utils accelerate
+python3 scripts/firered_wrapper.py
+```
+
+这个 wrapper 按官方 `Qwen3VLForConditionalGeneration + AutoProcessor` 路线写，不依赖额外 MCP 改造。
+
+### Chandra 必须纳入首批
+
+这点我同意，而且我已经把它补成首批默认示例。
+
+按 Chandra 官方仓库当前 README 和 `2026-03-18` 的最新 release：
+
+- `Chandra OCR 2` 明确支持两种推理方式：本地 `HuggingFace` 和远端 / 本地 `vLLM`。
+- 官方 benchmark 表里，`Chandra 2` 的 overall 分数是 `85.9 ± 0.8`，高于同表里的 `dots.ocr 1.5` 的 `83.9` 和 `Deepseek OCR` 的 `75.4`。
+
+官方来源：
+
+- https://github.com/datalab-to/chandra
+- https://github.com/datalab-to/chandra/releases/tag/latest
+
+仓库里现在已经给了两种 Chandra 跑法：
+
+1. `chandra-vllm`
+
+直接走 OpenAI 兼容本地服务，示例在：
+
+- `examples/benchmark/models.example.json`
+
+2. `chandra-hf-wrapper`
+
+直接走命令行 wrapper，脚本在：
+
+- `scripts/chandra_wrapper.py`
+
+这个脚本按 Chandra 官方 CLI 来调用：
+
+```bash
+pip install chandra-ocr[hf]
+python3 scripts/chandra_wrapper.py --method hf
+```
+
+如果你想走官方推荐的 vLLM 路线：
+
+```bash
+pip install chandra-ocr
+chandra_vllm
+```
+
+然后把 benchmark 里的 `chandra-vllm` 指到本机 `http://127.0.0.1:8000/v1` 即可。
 
 ## 环境变量
 
@@ -53,6 +188,96 @@ cargo run
 ```
 
 MCP server 走标准输入输出，正常情况下不会打印业务文本到 stdout。
+
+如果你想显式跑 server：
+
+```bash
+cargo run -- serve
+```
+
+## Benchmark 用法
+
+先准备两个 JSON：
+
+- 模型清单：`examples/benchmark/models.example.json`
+- 数据集清单：`examples/benchmark/dataset.example.json`
+
+运行：
+
+```bash
+cargo run -- benchmark run \
+  --models examples/benchmark/models.example.json \
+  --dataset examples/benchmark/dataset.example.json
+```
+
+默认会把结果写到：
+
+```bash
+benchmark-runs/<run-id>.json
+benchmark-runs/<run-id>.md
+```
+
+从已有结果重建报告：
+
+```bash
+cargo run -- benchmark report --input benchmark-runs/<run-id>.json
+```
+
+或者另存：
+
+```bash
+cargo run -- benchmark report \
+  --input benchmark-runs/<run-id>.json \
+  --output benchmark-runs/<run-id>-rerendered.md
+```
+
+### 模型清单格式
+
+OpenAI 兼容本地服务：
+
+```json
+{
+  "id": "glm-ocr-vllm",
+  "backend": "openai-compatible",
+  "base_url": "http://127.0.0.1:8000/v1",
+  "api_key": "EMPTY",
+  "model": "zai-org/GLM-OCR",
+  "max_output_tokens": 2048
+}
+```
+
+命令行 wrapper：
+
+```json
+{
+  "id": "lightonocr-wrapper",
+  "backend": "command",
+  "command": "python3",
+  "args": [
+    "scripts/run_local_ocr.py",
+    "--model",
+    "lightonai/LightOnOCR-2-1B"
+  ]
+}
+```
+
+### 数据集格式
+
+```json
+{
+  "name": "invoice-smoke-test",
+  "default_prompt": "Extract all visible text exactly as written.",
+  "cases": [
+    {
+      "id": "invoice-001",
+      "images": [
+        "./samples/invoice-001.png"
+      ],
+      "reference_text": "ACME Corp Invoice #1001"
+    }
+  ]
+}
+```
 
 ## 构建
 
@@ -135,6 +360,7 @@ cargo build --release
 cargo fmt
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
+cargo build --release
 ```
 
 ## Git
